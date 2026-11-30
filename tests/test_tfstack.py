@@ -3,6 +3,8 @@
 import contextlib
 import io
 import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -41,6 +43,18 @@ class SpecValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(SpecError, "cidr"):
             validate_spec(spec_with({"vpc": {"cidr": "10.0.0.1/16"}}))
 
+    def test_jwt_needs_issuer(self):
+        with self.assertRaisesRegex(SpecError, "'jwt_issuer' is required"):
+            validate_spec(spec_with({"lambda": {}, "apigw": {"auth": "jwt", "jwt_audience": "x"}}))
+
+    def test_jwt_options_without_jwt_auth_are_rejected(self):
+        with self.assertRaisesRegex(SpecError, "does not apply"):
+            validate_spec(spec_with({"lambda": {}, "apigw": {"jwt_issuer": "https://issuer.example.com"}}))
+
+    def test_bad_auth_mode_is_rejected(self):
+        with self.assertRaisesRegex(SpecError, "auth"):
+            validate_spec(spec_with({"lambda": {}, "apigw": {"auth": "basic"}}))
+
     def test_unknown_option_is_rejected(self):
         with self.assertRaisesRegex(SpecError, "unknown option 'size'"):
             validate_spec(spec_with({"s3": {"size": 3}}))
@@ -54,7 +68,7 @@ class RenderTests(unittest.TestCase):
         text = "\n".join(self.files.values())
         used = set(re.findall(r"\bvar\.([a-z0-9_]+)", text))
         declared = set(re.findall(r'variable "([a-z0-9_]+)"', self.files["tfstack_variables.tf"]))
-        assigned = set(re.findall(r"^([a-z0-9_]+) = ", self.files["tfstack.auto.tfvars"], re.M))
+        assigned = set(re.findall(r"^([a-z0-9_]+)\s+= ", self.files["tfstack.auto.tfvars"], re.M))
         self.assertEqual(used - declared, set())
         self.assertEqual(declared - assigned, set())
 
@@ -84,9 +98,66 @@ class RenderTests(unittest.TestCase):
         self.assertIn("prevent_destroy = true", prod)
         self.assertNotIn("prevent_destroy", dev)
 
+    def test_nat_layout_depends_on_env(self):
+        dev = render_generated(spec_with({"vpc": {"nat": True}}))["tfstack_main.tf"]
+        prod = render_generated(spec_with({"vpc": {"nat": True}}, env="prod"))["tfstack_main.tf"]
+        self.assertIn("single_nat_gateway = true", dev)
+        self.assertNotIn("one_nat_gateway_per_az", dev)
+        self.assertIn("one_nat_gateway_per_az = true", prod)
+        self.assertRegex(prod, r"single_nat_gateway\s+= false")
+
+    def test_api_is_throttled_and_open_by_default(self):
+        main = self.files["tfstack_main.tf"]
+        self.assertIn("throttling_rate_limit  = var.apigw_throttle_rate", main)
+        self.assertNotIn("authorization_type", main)
+        self.assertRegex(self.files["tfstack.auto.tfvars"], r"apigw_throttle_rate\s+= 100")
+
+    def test_jwt_auth_adds_authorizer(self):
+        files = render_generated(spec_with({
+            "lambda": {},
+            "apigw": {"auth": "jwt", "jwt_issuer": "https://issuer.example.com", "jwt_audience": "a, b"},
+        }))
+        main = files["tfstack_main.tf"]
+        self.assertIn('resource "aws_apigatewayv2_authorizer" "jwt"', main)
+        self.assertIn('authorization_type = "JWT"', main)
+        self.assertRegex(files["tfstack.auto.tfvars"], r'apigw_jwt_audience\s+= \["a", "b"\]')
+        if hcl2 is not None:
+            for name, content in files.items():
+                if name.endswith(".tf"):
+                    hcl2.loads(content)
+
+    def test_iam_auth_sets_route_authorization(self):
+        main = render_generated(spec_with({"lambda": {}, "apigw": {"auth": "iam"}}))["tfstack_main.tf"]
+        self.assertIn('authorization_type = "AWS_IAM"', main)
+        self.assertNotIn("aws_apigatewayv2_authorizer", main)
+
     def test_lambda_code_is_seeded_only_when_lambda_is_present(self):
         self.assertIn("src/lambda/app.py", seed_files(spec_with({"lambda": {}})))
         self.assertNotIn("src/lambda/app.py", seed_files(spec_with({"s3": {}})))
+
+
+SCENARIOS = {
+    "dev-full": spec_with({"vpc": {"nat": True}, "lambda": {"in_vpc": True}, "apigw": {}, "s3": {}}),
+    "prod-vpc-s3": spec_with({"vpc": {"nat": True}, "s3": {}}, env="prod"),
+    "jwt-api": spec_with({
+        "lambda": {},
+        "apigw": {"auth": "jwt", "jwt_issuer": "https://issuer.example.com", "jwt_audience": "a,b"},
+    }),
+    "iam-api": spec_with({"lambda": {"runtime": "nodejs20.x"}, "apigw": {"auth": "iam"}}),
+}
+
+
+@unittest.skipIf(shutil.which("terraform") is None, "terraform is not on PATH")
+class TerraformFmtTests(unittest.TestCase):
+    def test_generated_files_are_already_formatted(self):
+        for label, spec in SCENARIOS.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                for name, content in render_generated(spec).items():
+                    Path(tmp, name).write_text(content, encoding="utf-8")
+                result = subprocess.run(
+                    ["terraform", "fmt", "-check", "-diff", tmp], capture_output=True, text=True
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class CliTests(unittest.TestCase):
@@ -119,6 +190,21 @@ class CliTests(unittest.TestCase):
         code, _, err = self.run_cli("remove", "lambda")
         self.assertEqual(code, 1)
         self.assertIn("apigw", err)
+
+    def test_interactive_jwt_questions_are_asked_only_for_jwt(self):
+        from tfstack.prompts import Prompter
+        services = {}
+        answers = iter(["jwt", "https://issuer.example.com", "client-1", "", "", "", ""])
+        asked = []
+
+        def ask(label):
+            asked.append(label)
+            return next(answers)
+
+        cli.configure_services(Prompter(ask=ask, say=lambda *_: None), services, ["apigw"])
+        self.assertEqual(services["apigw"]["jwt_issuer"], "https://issuer.example.com")
+        self.assertIn("lambda", services)
+        validate_spec(spec_with(services))
 
     def test_generate_never_touches_user_files(self):
         self.assertEqual(self.run_cli("init", "--project", "demo-app", "--services", "lambda", "--defaults")[0], 0)

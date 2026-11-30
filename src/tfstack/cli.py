@@ -23,7 +23,10 @@ def configure_services(prompter: Prompter, services: Dict[str, Optional[dict]], 
         key = queue.pop(0)
         if key in services:
             continue
-        config = {field.name: prompter.field(field) for field in SERVICES[key].fields}
+        config: dict = {}
+        for field in SERVICES[key].fields:
+            if field.applies(config):
+                config[field.name] = prompter.field(field)
         services[key] = config
         for dep in requirements(key, config):
             if dep not in services and dep not in queue:

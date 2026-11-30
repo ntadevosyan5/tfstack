@@ -10,7 +10,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
-from .checks import check_az_count, check_bool, check_cidr, check_runtime
+from .checks import (
+    check_api_auth,
+    check_audience,
+    check_az_count,
+    check_bool,
+    check_cidr,
+    check_https_url,
+    check_positive_int,
+    check_runtime,
+)
 
 
 @dataclass(frozen=True)
@@ -20,6 +29,15 @@ class Field:
     default: object
     prompt: str
     check: Callable[[object], Optional[str]]
+    # Asked and validated only when this returns True for the options answered so far.
+    when: Optional[Callable[[dict], bool]] = None
+
+    def applies(self, config: dict) -> bool:
+        return self.when is None or self.when(config)
+
+
+def _jwt(config: dict) -> bool:
+    return config.get("auth") == "jwt"
 
 
 @dataclass(frozen=True)
@@ -53,7 +71,7 @@ SERVICES: Dict[str, Service] = {
                 "nat",
                 "bool",
                 False,
-                "Create a NAT Gateway? (billed hourly; private subnets need it for internet egress)",
+                "Create NAT Gateways? (billed hourly: one in total outside prod, one per AZ in prod)",
                 check_bool,
             ),
         ),
@@ -77,7 +95,13 @@ SERVICES: Dict[str, Service] = {
     "apigw": Service(
         key="apigw",
         label="API Gateway: HTTP API in front of the Lambda function",
-        fields=(),
+        fields=(
+            Field("auth", "str", "none", "Authorization (none, jwt or iam)", check_api_auth),
+            Field("jwt_issuer", "str", None, "JWT issuer URL", check_https_url, when=_jwt),
+            Field("jwt_audience", "str", None, "JWT audience (comma-separated client IDs)", check_audience, when=_jwt),
+            Field("throttle_rate", "int", 100, "Throttling: steady requests per second", check_positive_int),
+            Field("throttle_burst", "int", 50, "Throttling: burst limit", check_positive_int),
+        ),
         requires=_apigw_requires,
     ),
     "s3": Service(
@@ -91,8 +115,11 @@ SERVICES: Dict[str, Service] = {
 
 def effective_config(key: str, raw: Optional[dict]) -> dict:
     """The service's options with defaults filled in."""
-    config = {field.name: field.default for field in SERVICES[key].fields}
-    config.update(raw or {})
+    raw = raw or {}
+    config: dict = {}
+    for field in SERVICES[key].fields:
+        if field.applies(config):
+            config[field.name] = raw.get(field.name, field.default)
     return config
 
 
@@ -113,7 +140,14 @@ def validate_service(key: str, raw: Optional[dict]) -> Optional[str]:
         if name not in known:
             return f"unknown option '{name}'"
     config = effective_config(key, raw)
+    for name in raw or {}:
+        if name not in config:
+            return f"option '{name}' does not apply with these settings"
     for name, field in known.items():
+        if name not in config:
+            continue
+        if config[name] is None:
+            return f"'{name}' is required"
         error = field.check(config[name])
         if error:
             return f"'{name}': {error}"

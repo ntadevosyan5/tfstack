@@ -42,7 +42,7 @@ class Prompter:
         if field.kind == "bool":
             hint = "Y/n" if field.default else "y/N"
         else:
-            hint = str(field.default)
+            hint = None if field.default is None else str(field.default)
         return self._prompt(field.prompt, field.default, PARSERS[field.kind], field.check, hint=hint)
 
     def choose_services(self) -> List[str]:

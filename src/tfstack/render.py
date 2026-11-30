@@ -49,9 +49,15 @@ VPC_MODULE = '''module "vpc" {
 
   enable_dns_hostnames = true
   enable_nat_gateway   = var.enable_nat
-  single_nat_gateway   = true
+
+%NAT_LAYOUT%
 }
 '''
+
+# Outside prod one shared NAT Gateway keeps the bill down. In prod each AZ gets its own,
+# so losing one AZ does not cut internet egress for the others.
+SHARED_NAT = "  single_nat_gateway = true"
+NAT_PER_AZ = "  single_nat_gateway     = false\n  one_nat_gateway_per_az = true"
 
 S3_SETTINGS = '''resource "aws_s3_bucket_versioning" "main" {
   bucket = aws_s3_bucket.main.id
@@ -118,7 +124,7 @@ LAMBDA_SECURITY_GROUP = '''resource "aws_security_group" "lambda" {
 }
 '''
 
-APIGW_BLOCKS = '''resource "aws_apigatewayv2_api" "main" {
+APIGW_API = '''resource "aws_apigatewayv2_api" "main" {
   name          = "${local.name_prefix}-http-api"
   protocol_type = "HTTP"
 }
@@ -129,17 +135,30 @@ resource "aws_apigatewayv2_integration" "lambda" {
   integration_uri        = aws_lambda_function.main.invoke_arn
   payload_format_version = "2.0"
 }
+'''
 
-resource "aws_apigatewayv2_route" "default" {
-  api_id    = aws_apigatewayv2_api.main.id
-  route_key = "$default"
-  target    = "integrations/${aws_apigatewayv2_integration.lambda.id}"
+APIGW_JWT_AUTHORIZER = '''resource "aws_apigatewayv2_authorizer" "jwt" {
+  api_id           = aws_apigatewayv2_api.main.id
+  name             = "${local.name_prefix}-jwt"
+  authorizer_type  = "JWT"
+  identity_sources = ["$request.header.Authorization"]
+
+  jwt_configuration {
+    issuer   = var.apigw_jwt_issuer
+    audience = var.apigw_jwt_audience
+  }
 }
+'''
 
-resource "aws_apigatewayv2_stage" "default" {
+APIGW_STAGE = '''resource "aws_apigatewayv2_stage" "default" {
   api_id      = aws_apigatewayv2_api.main.id
   name        = "$default"
   auto_deploy = true
+
+  default_route_settings {
+    throttling_rate_limit  = var.apigw_throttle_rate
+    throttling_burst_limit = var.apigw_throttle_burst
+  }
 }
 
 resource "aws_lambda_permission" "apigw" {
@@ -189,6 +208,8 @@ def handler(event, context):
 
 
 def _hcl(value: object) -> str:
+    if isinstance(value, list):
+        return "[" + ", ".join(_hcl(item) for item in value) + "]"
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int):
@@ -213,6 +234,18 @@ def _variable_values(spec: dict, services: Dict[str, dict]) -> List[Tuple[str, s
         ]
     if "lambda" in services:
         values.append(("lambda_runtime", "string", "Lambda runtime", services["lambda"]["runtime"]))
+    if "apigw" in services:
+        api = services["apigw"]
+        values += [
+            ("apigw_throttle_rate", "number", "API Gateway steady-state requests per second", api["throttle_rate"]),
+            ("apigw_throttle_burst", "number", "API Gateway burst limit", api["throttle_burst"]),
+        ]
+        if api["auth"] == "jwt":
+            audience = [part.strip() for part in api["jwt_audience"].split(",") if part.strip()]
+            values += [
+                ("apigw_jwt_issuer", "string", "JWT issuer URL", api["jwt_issuer"]),
+                ("apigw_jwt_audience", "list(string)", "Accepted JWT audiences", audience),
+            ]
     if "s3" in services:
         values.append(("s3_versioning", "bool", "Enable S3 bucket versioning", services["s3"]["versioning"]))
     return values
@@ -258,7 +291,8 @@ def _variables(values: List[Tuple[str, str, str, object]]) -> str:
 
 
 def _tfvars(values: List[Tuple[str, str, str, object]]) -> str:
-    return "".join(f"{name} = {_hcl(value)}\n" for name, _, _, value in values)
+    width = max(len(name) for name, _, _, _ in values)
+    return "".join(f"{name.ljust(width)} = {_hcl(value)}\n" for name, _, _, value in values)
 
 
 def _s3_blocks(prevent_destroy: bool) -> str:
@@ -297,34 +331,61 @@ def _lambda_blocks(in_vpc: bool) -> str:
             "    security_group_ids = [aws_security_group.lambda.id]",
             "  }",
         ]
-    lines += [f"  depends_on       = [{', '.join(depends)}]", "}", ""]
+    lines += ["", f"  depends_on = [{', '.join(depends)}]", "}", ""]
     parts.append("\n".join(lines))
     return "\n".join(parts)
 
 
+def _vpc_module(env: str) -> str:
+    return VPC_MODULE.replace("%NAT_LAYOUT%", NAT_PER_AZ if env == "prod" else SHARED_NAT)
+
+
+def _apigw_blocks(config: dict) -> str:
+    route = [
+        'resource "aws_apigatewayv2_route" "default" {',
+        "  api_id    = aws_apigatewayv2_api.main.id",
+        '  route_key = "$default"',
+        '  target    = "integrations/${aws_apigatewayv2_integration.lambda.id}"',
+    ]
+    parts = [APIGW_API]
+    if config["auth"] == "jwt":
+        parts.append(APIGW_JWT_AUTHORIZER)
+        route += [
+            "",
+            '  authorization_type = "JWT"',
+            "  authorizer_id      = aws_apigatewayv2_authorizer.jwt.id",
+        ]
+    elif config["auth"] == "iam":
+        route += ["", '  authorization_type = "AWS_IAM"']
+    route += ["}", ""]
+    parts += ["\n".join(route), APIGW_STAGE]
+    return "\n".join(parts)
+
+
 def _main(env: str, services: Dict[str, dict]) -> str:
-    locals_lines = ['name_prefix = "${var.project}-${var.env}"']
+    locals_lines = [("name_prefix", '"${var.project}-${var.env}"')]
     data_blocks: List[str] = []
     blocks: List[str] = []
 
     if "vpc" in services:
         data_blocks.append(AZ_DATA)
         locals_lines += [
-            "azs             = slice(data.aws_availability_zones.available.names, 0, var.az_count)",
-            "private_subnets = [for i in range(var.az_count) : cidrsubnet(var.vpc_cidr, 4, i)]",
+            ("azs", "slice(data.aws_availability_zones.available.names, 0, var.az_count)"),
+            ("private_subnets", "[for i in range(var.az_count) : cidrsubnet(var.vpc_cidr, 4, i)]"),
             # public subnets start at netnum 8 so they never overlap the private ones
-            "public_subnets  = [for i in range(var.az_count) : cidrsubnet(var.vpc_cidr, 4, i + 8)]",
+            ("public_subnets", "[for i in range(var.az_count) : cidrsubnet(var.vpc_cidr, 4, i + 8)]"),
         ]
-        blocks.append(VPC_MODULE)
+        blocks.append(_vpc_module(env))
     if "s3" in services:
         data_blocks.append(CALLER_DATA)
         blocks.append(_s3_blocks(prevent_destroy=(env == "prod")))
     if "lambda" in services:
         blocks.append(_lambda_blocks(services["lambda"]["in_vpc"]))
     if "apigw" in services:
-        blocks.append(APIGW_BLOCKS)
+        blocks.append(_apigw_blocks(services["apigw"]))
 
-    locals_block = "locals {\n" + "".join(f"  {line}\n" for line in locals_lines) + "}\n"
+    width = max(len(name) for name, _ in locals_lines)
+    locals_block = "locals {\n" + "".join(f"  {name.ljust(width)} = {expr}\n" for name, expr in locals_lines) + "}\n"
     return "\n".join([locals_block, *data_blocks, *blocks])
 
 

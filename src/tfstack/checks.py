@@ -52,3 +52,30 @@ def check_az_count(value: Any) -> Optional[str]:
 
 def check_bool(value: Any) -> Optional[str]:
     return None if isinstance(value, bool) else "must be true or false"
+
+
+def check_positive_int(value: Any) -> Optional[str]:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 10000:
+        return "must be a whole number from 1 to 10000"
+    return None
+
+
+API_AUTH_MODES = ("none", "jwt", "iam")
+
+
+def check_api_auth(value: Any) -> Optional[str]:
+    return None if value in API_AUTH_MODES else f"must be one of: {', '.join(API_AUTH_MODES)}"
+
+
+def check_https_url(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or not re.fullmatch(r"https://[^\s\"]+", value):
+        return "expected an https:// URL, e.g. https://cognito-idp.<region>.amazonaws.com/<pool-id>"
+    return None
+
+
+def check_audience(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or not [part for part in value.split(",") if part.strip()]:
+        return "expected one or more comma-separated audiences (client IDs)"
+    if '"' in value:
+        return "must not contain quotes"
+    return None

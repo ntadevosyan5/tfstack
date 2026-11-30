@@ -65,7 +65,12 @@ services:
   lambda:
     runtime: python3.12
     in_vpc: true
-  apigw: {}
+  apigw:
+    auth: jwt            # none (default), jwt or iam
+    jwt_issuer: https://cognito-idp.eu-central-1.amazonaws.com/eu-central-1_example
+    jwt_audience: my-client-id   # comma-separated for several
+    throttle_rate: 100   # requests per second
+    throttle_burst: 50
   s3:
     versioning: true
 ```
@@ -81,6 +86,8 @@ Dependencies are checked when the spec is loaded:
 ## Safety
 
 - The S3 bucket gets `prevent_destroy` when `env` is `prod`.
+- With `nat: true`, every env except `prod` shares one NAT Gateway to keep costs down. `prod` gets one per AZ, so losing an AZ does not cut egress for the others.
+- The HTTP API is always throttled. Set `auth` to `jwt` or `iam` for anything that is not public.
 - tfstack never runs `terraform apply`. Read the plan first.
 - Use the remote backend in `backend.tf` for anything shared, and never commit state.
 - Commit `.terraform.lock.hcl`, which pins provider versions.
